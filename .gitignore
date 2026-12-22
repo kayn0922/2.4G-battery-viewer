@@ -1,7 +1,12 @@
-# Python 缓存（字节码里会嵌入本机绝对路径）
+# Python 缓存与构建产物
 __pycache__/
 *.pyc
 *.pyo
+build/
+dist/
+*.spec.bak
+*.nsi
+DeviceBatteryViewer.spec.bak
 
 # 运行时产生的文件
 tray_pid.txt

@@ -3,7 +3,7 @@
 
 界面约定
 --------
-* 通知区域两个图标：ATK 鼠标（纯数字）、DARKRIM 耳机（数字带深色底板）。
+* 通知区域两个图标：RK 键盘（纯数字）、雷柏鼠标（数字带深色底板）。
   图标颜色随电量变化：绿 ≥60 / 黄 30-59 / 红 <30。
 * **右键图标 → 直接打开简洁界面**（界面里改设置：刷新间隔 / 开机自启 / 退出托盘）。
 * 左键图标 → 立刻刷新一次。
@@ -41,6 +41,7 @@ import battery as bt
 import darkrim_proto as drp
 import win_icon
 import tray_common as tc
+from my_devices import read_rk, read_rapoo
 
 BASE_DIR = tc.BASE_DIR
 APP_NAME = tc.APP_NAME
@@ -156,8 +157,8 @@ KERNEL32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
 
 TRAY_ICONS = [
     # (uID, key, 提示名, 是否带底板)
-    (1, "mouse", "ATK 鼠标", False),
-    (2, "headset", "DARKRIM 耳机", True),
+    (1, "keyboard", "RK 键盘", False),
+    (2, "mouse", "雷柏鼠标", True),
 ]
 
 
@@ -172,23 +173,14 @@ def _find_iface(vid: int, usage_page: int, output_len: int = 0):
     return None
 
 
+def read_keyboard() -> tuple[Optional[int], str]:
+    reading = read_rk()
+    return reading.level, reading.error
+
+
 def read_mouse() -> tuple[Optional[int], str]:
-    iface = _find_iface(0x373B, 0xFF05, 64) or _find_iface(0x373B, 0xFF02)
-    if iface is None:
-        return None, "没找到接收器"
-    try:
-        res = bt.strategy_vendor_protocol(iface)
-    except Exception as e:
-        return None, f"读取失败：{e}"
-    if res is None:
-        return None, "没有可用的读取方式"
-    if res.ok:
-        return res.level, ""
-    return None, res.detail or "无回复（动一下鼠标）"
-
-
-def read_headset() -> tuple[Optional[int], str]:
-    return drp.read_battery_only(timeout=0.4)
+    reading = read_rapoo()
+    return reading.level, reading.error
 
 
 # --------------------------------------------------------------------------
@@ -303,16 +295,16 @@ class TrayApp:
 
     def _worker(self, hwnd: int) -> None:
         try:
+            self.levels["keyboard"] = read_keyboard()
             self.levels["mouse"] = read_mouse()
-            self.levels["headset"] = read_headset()
         except Exception:
             self.log("读取异常:\n" + traceback.format_exc())
         USER32.PostMessageW(hwnd, MSG_REFRESH_DONE, 0, 0)
 
     def on_refresh_done(self) -> None:
         self.busy = False
-        m, h = self.levels["mouse"], self.levels["headset"]
-        self.log(f"刷新完成：鼠标={m[0]}（{m[1] or 'ok'}） 耳机={h[0]}（{h[1] or 'ok'}）")
+        k, m = self.levels["keyboard"], self.levels["mouse"]
+        self.log(f"刷新完成：RK键盘={k[0]}（{k[1] or 'ok'}） 雷柏鼠标={m[0]}（{m[1] or 'ok'}）")
         self.update_icons()
 
     # ---- 打开简洁界面 ---------------------------------------------------
@@ -325,9 +317,8 @@ class TrayApp:
             return
         import subprocess
         try:
-            subprocess.Popen([tc.pythonw_path(),
-                              os.path.join(BASE_DIR, "my_devices.py")],
-                             cwd=BASE_DIR, creationflags=0x00000008)
+            subprocess.Popen(tc.ui_command(), cwd=BASE_DIR,
+                             creationflags=0x00000008)
             self.log("已打开简洁界面")
         except Exception as e:
             self.log(f"打开界面失败：{e}")

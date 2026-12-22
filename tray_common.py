@@ -17,9 +17,20 @@ from typing import Optional
 import win_link
 import win_shell
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "tray_config.json")
-PID_FILE = os.path.join(BASE_DIR, "tray_pid.txt")
+BASE_DIR = (os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
+
+
+def user_data_dir() -> str:
+    root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(root, "DeviceBatteryViewer")
+
+
+USER_DATA_DIR = user_data_dir() if getattr(sys, "frozen", False) else BASE_DIR
+if getattr(sys, "frozen", False):
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+CONFIG_PATH = os.path.join(USER_DATA_DIR, "tray_config.json")
+PID_FILE = os.path.join(USER_DATA_DIR, "tray_pid.txt")
 
 APP_NAME = "DeviceBatteryTray"
 WND_CLASS = "DeviceBatteryTrayWnd"
@@ -57,6 +68,13 @@ USER32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
 # --------------------------------------------------------------------------
 # 配置
 # --------------------------------------------------------------------------
+def user_data_dir() -> str:
+    root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(root, "DeviceBatteryViewer")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -87,6 +105,8 @@ def save_config(cfg: dict) -> None:
 # 开机自启：启动文件夹里的快捷方式（.lnk），不再用注册表
 # --------------------------------------------------------------------------
 def pythonw_path() -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
     exe = sys.executable or ""
     cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
     return cand if os.path.exists(cand) else exe
@@ -96,8 +116,25 @@ def tray_script() -> str:
     return os.path.join(BASE_DIR, "tray_app.py")
 
 
+def tray_arguments() -> str:
+    return "--tray" if getattr(sys, "frozen", False) else f'"{tray_script()}"'
+
+
+def tray_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--tray"]
+    return [pythonw_path(), tray_script()]
+
+
+def ui_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [pythonw_path(), os.path.join(BASE_DIR, "my_devices.py")]
+
+
 def autostart_command() -> str:
-    return f'"{pythonw_path()}" "{tray_script()}"'
+    args = tray_arguments()
+    return f'"{pythonw_path()}"' + (f" {args}" if args else "")
 
 
 STARTUP_LNK_NAME = "电量托盘.lnk"
@@ -207,9 +244,9 @@ def set_autostart(enabled: bool) -> bool:
     if enabled:
         ok = win_shell.create_shortcut(
             startup_lnk(), pythonw_path(),
-            arguments=f'"{tray_script()}"',
+            arguments=tray_arguments(),
             workdir=BASE_DIR,
-            description="设备电量托盘：常驻显示 ATK 鼠标 / DARKRIM 耳机电量")
+            description="设备电量托盘：常驻显示 RK 键盘 / 雷柏鼠标电量")
         _set_startup_approved(True)
     else:
         _clear_startup_approved()
@@ -261,12 +298,23 @@ def desktop_link_status() -> dict:
 
 
 def install_desktop_links() -> dict:
-    """建桌面链接：项目文件夹的目录链接 + 启动脚本的软链接。
-
-    返回 {'folder': 类型, 'links': {名字: 类型}, 'errors': [消息]}
-    """
+    """Create desktop launch links for the source or frozen application."""
     d = win_shell.desktop_dir()
     out: dict = {"folder": "", "links": {}, "errors": []}
+
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        for name, args in (("设备电量查看器.lnk", ""),
+                           ("电量托盘.lnk", "--tray")):
+            path = os.path.join(d, name)
+            ok = win_shell.create_shortcut(
+                path, exe, arguments=args, workdir=BASE_DIR,
+                description="RK 键盘 / 雷柏鼠标电量查看器", icon=exe)
+            if ok:
+                out["links"][name] = "shortcut"
+            else:
+                out["errors"].append(f"无法创建快捷方式：{path}")
+        return out
 
     try:
         out["folder"] = win_link.create_dir_link(
@@ -327,8 +375,8 @@ def start_tray_app(wait_timeout: float = 6.0) -> bool:
         return True
     cleanup_zombie()
     try:
-        subprocess.Popen([pythonw_path(), os.path.join(BASE_DIR, "tray_app.py")],
-                         cwd=BASE_DIR, creationflags=0x00000008)
+        subprocess.Popen(tray_command(), cwd=BASE_DIR,
+                         creationflags=0x00000008)
     except Exception:
         return False
     return wait_for_tray(wait_timeout)
@@ -480,7 +528,13 @@ def cleanup_zombie(wait: float = 2.0) -> bool:
         return False
     image = os.path.basename(process_image(pid)).lower()
     cmd = process_cmdline(pid).lower()
-    if not (image.startswith("python") and "tray_app" in cmd):
+    if getattr(sys, "frozen", False):
+        is_ours = os.path.normcase(process_image(pid)) == os.path.normcase(sys.executable)
+        is_tray = "--tray" in cmd.lower()
+    else:
+        is_ours = image.startswith("python")
+        is_tray = "tray_app" in cmd.lower()
+    if not (is_ours and is_tray):
         remove_pid()
         return False
     if not kill_pid(pid):

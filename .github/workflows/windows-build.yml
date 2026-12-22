@@ -1,0 +1,61 @@
+name: Windows installer build
+
+on:
+  push:
+    branches:
+      - main
+      - workbuddy/rk-rapoo-battery
+  pull_request:
+    branches:
+      - main
+      - workbuddy/rk-rapoo-battery
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Verify tkinter is available
+        shell: pwsh
+        run: |
+          python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+
+      - name: Install build dependency
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: Compile Python sources
+        shell: pwsh
+        run: |
+          python -m py_compile app_launcher.py installer_support.py my_devices.py tray_app.py tray_common.py hid_win.py win_link.py win_shell.py win_icon.py battery.py bt_battery.py darkrim_proto.py
+
+      - name: Build per-user installer
+        run: python -m PyInstaller --clean --noconfirm --distpath dist --workpath build DeviceBatteryViewer.spec
+
+      - name: Verify installer output
+        shell: pwsh
+        run: |
+          $installer = "dist/DeviceBatteryViewer-Setup.exe"
+          if (-not (Test-Path $installer)) { throw "Installer was not produced: $installer" }
+          $file = Get-Item $installer
+          if ($file.Length -lt 1000000) { throw "Installer is unexpectedly small ($($file.Length) bytes)" }
+          Write-Host "Verified $($file.FullName) ($($file.Length) bytes)"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviceBatteryViewer-Windows-Setup
+          path: dist/DeviceBatteryViewer-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
