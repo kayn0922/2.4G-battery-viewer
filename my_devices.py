@@ -92,11 +92,13 @@ def _read_reply(dev: hw.HidDevice, command: int, timeout: float = 1.0,
 def read_rk() -> Reading:
     """Read RK battery only after the receiver identifies a known RK keyboard."""
     r = Reading("RK 键盘", "未连接")
+    r.subtitle = "VID:PID 258A:0150"
     iface = next((d for d in hw.enumerate_hid()
                   if (d.vid, d.pid, d.usage_page, d.usage, d.input_len, d.output_len)
                   == (RK_VID, RK_PID, RK_USAGE_PAGE, RK_USAGE, 20, 20)), None)
     if iface is None:
-        r.error = "未找到 RK 2.4G 接收器 (258A:0150)"
+        # Some RK receivers are not exposed while a shared proprietary driver owns them.
+        r.error = "RK接收器当前未暴露可访问的FF02:0002接口；请切到2.4G模式并重插接收器"
         return r
     r.subtitle = f"{iface.vid_pid} · {iface.product or 'RK 2.4G 接收器'}"
     try:
