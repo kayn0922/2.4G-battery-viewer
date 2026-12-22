@@ -67,26 +67,54 @@ def _rk_request(command: int) -> bytes:
     return bytes(frame)
 
 
-def _rk_valid(reply: bytes, command: int, minimum_payload: int,
-              allow_zero_checksum: bool = False) -> bool:
-    checksum = sum(reply[:19]) & 0xFF if len(reply) == 20 else -1
-    return (len(reply) == 20 and reply[0] == 0x13 and reply[1] == command
+def _rk_valid(reply: bytes, command: int, minimum_payload: int) -> bool:
+    """Validate a complete 20-byte RK receiver response and its checksum."""
+    if len(reply) != 20:
+        return False
+    checksum = sum(reply[:19]) & 0xFF
+    return (reply[0] == 0x13 and reply[1] == command
             and reply[2] == 0x01 and reply[3] == 0
             and (reply[4] & 0x0F) >= minimum_payload
-            and (checksum == reply[19] or (allow_zero_checksum and reply[19] == 0)))
+            and checksum == reply[19])
 
 
-def _read_reply(dev: hw.HidDevice, command: int, timeout: float = 1.0,
-                allow_zero_checksum: bool = False) -> Optional[bytes]:
+def _rk_identity(reply: bytes) -> Optional[tuple[int, int]]:
+    """Return (family, model number) for a structurally valid identity reply."""
+    if not _rk_valid(reply, 0x05, 6) or reply[6:9] != bytes(3):
+        return None
+    return reply[5], reply[9] << 8 | reply[10]
+
+
+def _rk_battery(reply: bytes) -> Optional[tuple[int, bool]]:
+    """Decode the documented two-byte battery payload: percent, status flags."""
+    if not _rk_valid(reply, 0x4A, 2) or not 1 <= reply[5] <= 100:
+        return None
+    return reply[5], bool(reply[6] & 0xF0)
+
+
+def _read_reply(dev: hw.HidDevice, command: int, minimum_payload: int,
+                timeout: float = 1.0, diagnostics: Optional[dict] = None) -> Optional[bytes]:
     """Send one documented receiver query and wait for its matching reply."""
     dev.drain()
     dev.write_output(_rk_request(command))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         report = dev.read_input(timeout_ms=min(200, max(1, int((deadline - time.monotonic()) * 1000))))
-        if report and _rk_valid(report, command, 1, allow_zero_checksum):
-            return report
+        if report:
+            if diagnostics is not None:
+                diagnostics["count"] = diagnostics.get("count", 0) + 1
+                diagnostics["last"] = report
+            if _rk_valid(report, command, minimum_payload):
+                return report
     return None
+
+
+def _rk_read_diagnostic(diagnostics: dict) -> str:
+    count = diagnostics.get("count", 0)
+    if not count:
+        return "1 秒内未收到任何 Input Report"
+    last = diagnostics.get("last", b"")
+    return f"收到 {count} 条非匹配报告；末帧={last.hex(' ').upper()}"
 
 
 def read_rk() -> Reading:
@@ -97,34 +125,34 @@ def read_rk() -> Reading:
                   if (d.vid, d.pid, d.usage_page, d.usage, d.input_len, d.output_len)
                   == (RK_VID, RK_PID, RK_USAGE_PAGE, RK_USAGE, 20, 20)), None)
     if iface is None:
-        # Some RK receivers are not exposed while a shared proprietary driver owns them.
-        r.error = "RK接收器当前未暴露可访问的FF02:0002接口；请切到2.4G模式并重插接收器"
+        r.error = "未找到可访问的 RK 接收器接口 FF02:0002 (258A:0150)；请切到 2.4G 模式并重插接收器"
         return r
     r.subtitle = f"{iface.vid_pid} · {iface.product or 'RK 2.4G 接收器'}"
     try:
         with hw.HidDevice(iface.path, write=True) as dev:
-            identity = _read_reply(dev, 0x05, allow_zero_checksum=True)
-            if identity is None:
-                r.error = "接收器未返回有效键盘身份；未发送电量请求"
+            if not dev.write_access:
+                r.error = "接收器只读打开，无法发送身份查询；请关闭 RK 驱动后重试"
                 return r
-            # RK identity response: family in byte 5, model number in bytes 9..10.
-            # Do not query battery for unrecognized devices behind this shared receiver.
-            model = (identity[5], identity[9] << 8 | identity[10])
+            identity_diag: dict = {}
+            identity = _read_reply(dev, 0x05, 6, diagnostics=identity_diag)
+            model = _rk_identity(identity) if identity is not None else None
+            if model is None:
+                r.error = "未确认键盘身份；为避免向共享接收器后的非 RK 设备发查询，已停止。" \
+                          + _rk_read_diagnostic(identity_diag)
+                return r
             known = _rk_known_models()
             if model not in known:
-                r.error = "接收器后设备不是已识别的 RK 电池键盘；未发送电量请求"
+                r.error = f"身份帧有效，但型号 {model[0]:02X}:{model[1]:04X} 不在已知 RK 电池型号表；未发送电量请求"
                 return r
             r.title = f"RK {known[model]} 键盘"
-            battery = _read_reply(dev, 0x4A, allow_zero_checksum=True)
-            if battery is None:
-                r.error = f"已识别 {known[model]}，但电量命令无有效回复"
+            battery_diag: dict = {}
+            battery = _read_reply(dev, 0x4A, 2, diagnostics=battery_diag)
+            decoded = _rk_battery(battery) if battery is not None else None
+            if decoded is None:
+                r.error = f"已识别 {known[model]}，但 0x4A 电量回复无效；{_rk_read_diagnostic(battery_diag)}"
                 return r
-            level = battery[5]
-            if not 1 <= level <= 100:
-                r.error = "键盘回复的电量值无效"
-                return r
-            r.level = level
-            r.status = "充电中" if battery[6] & 0xF0 else ""
+            r.level, charging = decoded
+            r.status = "充电中" if charging else ""
             r.detail = "RK 2.4G 接收器电量回复（命令 0x4A）"
             return r
     except Exception as e:
@@ -172,6 +200,11 @@ def _rk_known_models() -> dict[tuple[int, int], str]:
         (0x06, 0x00D2, "M75"), (0x06, 0x00D6, "S104"), (0x06, 0x00E1, "S104"),
         (0x06, 0x00E2, "S104"), (0x06, 0x00F0, "M75"), (0x06, 0x00F1, "M75"),
         (0x06, 0x0109, "S104"), (0x06, 0x0112, "M75"),
+        (0x0A, 0x0004, "R87Pro"), (0x0A, 0x0006, "F75"), (0x0A, 0x0015, "T75"),
+        (0x0A, 0x0020, "R98Pro"), (0x0A, 0x0021, "X87"), (0x0A, 0x0022, "R98Pro"),
+        (0x0A, 0x0025, "A72"), (0x0A, 0x003B, "R108Pro"), (0x0A, 0x003D, "X87"),
+        (0x0A, 0x003F, "R98Pro"), (0x0A, 0x0043, "R98Pro"),
+        (0x0A, 0x0045, "K71R Pro"), (0x0A, 0x0046, "R98Pro V2"),
     ]
     return {(family, number): name for family, number, name in models}
 
@@ -234,17 +267,17 @@ def cli_once() -> None:
 # ==========================================================================
 # 界面
 # ==========================================================================
-BG = "#1b1c1f"
-PANEL = "#232529"
-PANEL2 = "#2b2e33"
-FG = "#e8e8ea"
-MUTED = "#9aa0a6"
+BG = "#f4f6fa"
+PANEL = "#ffffff"
+PANEL2 = "#e9edf4"
+FG = "#182230"
+MUTED = "#667085"
 FONT = ("Microsoft YaHei UI", 10)
 
 LEVEL_STYLE = [
-    (60, "#5ddc8a", "电量充足"),
-    (30, "#f5c451", "电量中等"),
-    (0,  "#ff6b6b", "电量偏低"),
+    (60, "#16845b", "电量充足"),
+    (30, "#b7791f", "电量中等"),
+    (0,  "#c2413b", "电量偏低"),
 ]
 
 
@@ -260,48 +293,62 @@ def level_color(level: Optional[int]) -> str:
 class DeviceCard:
     """一块设备卡片。"""
 
-    def __init__(self, parent, title: str):
-        import tkinter as tk
+    def __init__(self, parent, title: str, style):
         from tkinter import ttk
 
-        self.frame = ttk.Frame(parent, style="Card.TFrame", padding=16)
-        self.lab_title = ttk.Label(self.frame, text=title, style="CardTitle.TLabel")
-        self.lab_title.pack(anchor="w")
-        self.lab_sub = ttk.Label(self.frame, text="正在读取…", style="CardSub.TLabel")
-        self.lab_sub.pack(anchor="w", pady=(2, 0))
+        self.style = style
+        self.progress_style = f"Card{id(self)}.Horizontal.TProgressbar"
+        self.style.configure(self.progress_style, background="#356AE6",
+                             troughcolor="#E9EDF4", borderwidth=0, thickness=9)
+        self.frame = ttk.Frame(parent, style="Card.TFrame", padding=(20, 18))
+        head = ttk.Frame(self.frame, style="Card.TFrame")
+        head.pack(fill="x")
+        self.lab_title = ttk.Label(head, text=title, style="CardTitle.TLabel")
+        self.lab_title.pack(side="left")
+        self.lab_badge = ttk.Label(head, text="等待读取", style="BadgeIdle.TLabel", padding=(9, 3))
+        self.lab_badge.pack(side="right")
 
-        self.lab_level = ttk.Label(self.frame, text="--", style="CardBig.TLabel")
-        self.lab_level.pack(anchor="w", pady=(10, 0))
-        self.lab_status = ttk.Label(self.frame, text="", style="CardSub.TLabel")
-        self.lab_status.pack(anchor="w")
+        self.lab_sub = ttk.Label(self.frame, text="正在读取…", style="CardSub.TLabel")
+        self.lab_sub.pack(anchor="w", pady=(5, 13))
+        ttk.Separator(self.frame).pack(fill="x")
+
+        levelrow = ttk.Frame(self.frame, style="Card.TFrame")
+        levelrow.pack(fill="x", pady=(14, 0))
+        self.lab_level = ttk.Label(levelrow, text="--", style="CardBig.TLabel")
+        self.lab_level.pack(side="left")
+        self.lab_status = ttk.Label(levelrow, text="", style="CardStatus.TLabel")
+        self.lab_status.pack(side="left", padx=(12, 0), pady=(12, 0))
 
         self.bar = ttk.Progressbar(self.frame, mode="determinate", maximum=100,
-                                   style="Card.Horizontal.TProgressbar")
-        self.bar.pack(fill="x", pady=(10, 8))
+                                   style=self.progress_style)
+        self.bar.pack(fill="x", pady=(12, 16))
 
         self.lab_detail = ttk.Label(self.frame, text="", style="CardSub.TLabel",
-                                    wraplength=250, justify="left")
-        self.lab_detail.pack(anchor="w")
+                                    wraplength=310, justify="left")
+        self.lab_detail.pack(anchor="w", fill="x")
         self.lab_extra = ttk.Label(self.frame, text="", style="CardSub.TLabel",
-                                   wraplength=250, justify="left")
-        self.lab_extra.pack(anchor="w", pady=(4, 0))
+                                   wraplength=310, justify="left")
+        self.lab_extra.pack(anchor="w", fill="x", pady=(5, 0))
 
     def update(self, r: Reading) -> None:
         self.lab_sub.configure(text=r.subtitle)
         if r.ok:
-            self.lab_level.configure(text=f"{r.level}%",
-                                     foreground=level_color(r.level))
-            st = r.status if r.status not in ("未知", "状态未知") else ""
-            self.lab_status.configure(text=st)
+            color = level_color(r.level)
+            self.lab_level.configure(text=f"{r.level}%", foreground=color)
+            self.lab_status.configure(text=r.status if r.status not in ("未知", "状态未知") else "")
+            self.lab_badge.configure(text="已连接", style="BadgeGood.TLabel")
             self.bar["value"] = r.level or 0
+            self.style.configure(self.progress_style, background=color)
             self.lab_detail.configure(text=r.detail)
             self.lab_extra.configure(text=r.extra)
         else:
             self.lab_level.configure(text="--", foreground=MUTED)
             self.lab_status.configure(text="")
+            self.lab_badge.configure(text="需检查", style="BadgeWarn.TLabel")
             self.bar["value"] = 0
-            self.lab_detail.configure(text=r.error)
-            self.lab_extra.configure(text="")
+            self.style.configure(self.progress_style, background="#98A2B3")
+            self.lab_detail.configure(text=r.error or "暂未读取到设备电量")
+            self.lab_extra.configure(text=r.extra)
 
 
 def build_ui():
@@ -311,8 +358,8 @@ def build_ui():
     root = tk.Tk()
     root.title(tc.UI_TITLE)
     root.configure(bg=BG)
-    root.geometry("680x470")
-    root.minsize(620, 440)
+    root.geometry("780x570")
+    root.minsize(700, 530)
 
     style = ttk.Style(root)
     style.theme_use("clam")
@@ -322,25 +369,31 @@ def build_ui():
     style.configure("Panel.TFrame", background=PANEL)
     style.configure("TLabel", background=BG, foreground=FG, font=FONT)
     style.configure("H1.TLabel", background=BG, foreground=FG,
-                    font=("Microsoft YaHei UI", 15, "bold"))
+                    font=("Microsoft YaHei UI", 20, "bold"))
     style.configure("Muted.TLabel", background=BG, foreground=MUTED,
                     font=("Microsoft YaHei UI", 9))
     style.configure("CardTitle.TLabel", background=PANEL, foreground=FG,
-                    font=("Microsoft YaHei UI", 12, "bold"))
+                    font=("Microsoft YaHei UI", 13, "bold"))
     style.configure("CardSub.TLabel", background=PANEL, foreground=MUTED,
                     font=("Microsoft YaHei UI", 9))
-    style.configure("CardBig.TLabel", background=PANEL, foreground="#5ddc8a",
-                    font=("Microsoft YaHei UI", 40, "bold"))
-    style.configure("Card.Horizontal.TProgressbar", background="#4f8cff",
-                    troughcolor=PANEL2, borderwidth=0, thickness=8)
-    style.configure("TButton", background=PANEL2, foreground=FG, borderwidth=0,
-                    focusthickness=0, padding=(14, 7), font=FONT)
-    style.map("TButton", background=[("active", "#3a3f47"), ("disabled", "#2a2c30")],
-              foreground=[("disabled", "#6b7076")])
-    style.configure("Accent.TButton", background="#4f8cff", foreground="#ffffff")
-    style.map("Accent.TButton", background=[("active", "#6ea1ff")])
+    style.configure("CardStatus.TLabel", background=PANEL, foreground=MUTED,
+                    font=("Microsoft YaHei UI", 10, "bold"))
+    style.configure("CardBig.TLabel", background=PANEL, foreground="#16845b",
+                    font=("Microsoft YaHei UI", 42, "bold"))
+    style.configure("BadgeIdle.TLabel", background="#EEF1F6", foreground="#667085",
+                    font=("Microsoft YaHei UI", 9, "bold"))
+    style.configure("BadgeGood.TLabel", background="#E7F6EE", foreground="#147A4B",
+                    font=("Microsoft YaHei UI", 9, "bold"))
+    style.configure("BadgeWarn.TLabel", background="#FFF2E5", foreground="#A85A13",
+                    font=("Microsoft YaHei UI", 9, "bold"))
+    style.configure("TButton", background="#E8EDF6", foreground=FG, borderwidth=0,
+                    focusthickness=0, padding=(14, 8), font=FONT)
+    style.map("TButton", background=[("active", "#DDE5F2"), ("disabled", "#E8EBF0")],
+              foreground=[("disabled", "#8A93A2")])
+    style.configure("Accent.TButton", background="#356AE6", foreground="#ffffff")
+    style.map("Accent.TButton", background=[("active", "#2859C5")])
     style.configure("TCheckbutton", background=BG, foreground=FG, font=FONT)
-    style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2,
+    style.configure("TCombobox", fieldbackground="#EEF1F6", background="#EEF1F6",
                     foreground=FG)
 
     state = {"busy": False, "auto": True, "interval": 60, "after_id": None,
@@ -352,9 +405,13 @@ def build_ui():
     state["interval"] = int(cfg["interval"])
 
     # ---- 顶部 ----
-    head = ttk.Frame(root, padding=(18, 16, 18, 8))
+    head = ttk.Frame(root, padding=(22, 20, 22, 12))
     head.pack(fill="x")
-    ttk.Label(head, text=tc.UI_TITLE, style="H1.TLabel").pack(side="left")
+    titlebox = ttk.Frame(head)
+    titlebox.pack(side="left", fill="x", expand=True)
+    ttk.Label(titlebox, text=tc.UI_TITLE, style="H1.TLabel").pack(anchor="w")
+    ttk.Label(titlebox, text="查看 2.4G 键盘与鼠标电量 · 本地读取，不上传数据",
+              style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
 
     v_auto = tk.BooleanVar(value=True)
     v_interval = tk.StringVar(
@@ -370,23 +427,23 @@ def build_ui():
                     command=on_auto).pack(side="right", padx=(0, 12))
 
     # ---- 卡片 ----
-    body = ttk.Frame(root, padding=(18, 4, 18, 4))
+    body = ttk.Frame(root, padding=(22, 2, 22, 12))
     body.pack(fill="both", expand=True)
     body.columnconfigure(0, weight=1, uniform="card")
     body.columnconfigure(1, weight=1, uniform="card")
     body.rowconfigure(0, weight=1)
 
-    card_keyboard = DeviceCard(body, "RK 键盘")
-    card_keyboard.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-    card_mouse = DeviceCard(body, "雷柏鼠标")
-    card_mouse.frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    card_keyboard = DeviceCard(body, "RK 无线键盘", style)
+    card_keyboard.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 9))
+    card_mouse = DeviceCard(body, "雷柏无线鼠标", style)
+    card_mouse.frame.grid(row=0, column=1, sticky="nsew", padx=(9, 0))
 
-    foot = ttk.Label(root, text="正在读取…", style="Muted.TLabel", padding=(18, 4))
+    foot = ttk.Label(root, text="正在读取…", style="Muted.TLabel", padding=(22, 5))
     foot.pack(fill="x", side="bottom")
 
     # ---- 设置区 ----
-    setbar = ttk.Frame(root, style="Panel.TFrame", padding=(14, 10))
-    setbar.pack(fill="x", padx=18, pady=(2, 8))
+    setbar = ttk.Frame(root, style="Panel.TFrame", padding=(18, 13))
+    setbar.pack(fill="x", padx=22, pady=(0, 8))
 
     def refresh_tray_state():
         if state.get("starting"):
@@ -490,14 +547,14 @@ def build_ui():
 
         threading.Thread(target=work, daemon=True).start()
 
-    # 设置区：第一行放设置项，第二行放托盘相关按钮与状态
+    # 设置区：分成偏好和托盘两行，避免按钮、说明文字挤成一团。
     row_a = ttk.Frame(setbar, style="Panel.TFrame")
     row_a.pack(fill="x")
     row_b = ttk.Frame(setbar, style="Panel.TFrame")
-    row_b.pack(fill="x", pady=(9, 0))
+    row_b.pack(fill="x", pady=(12, 0))
 
-    ttk.Label(row_a, text="设置", style="CardTitle.TLabel").pack(side="left")
-    ttk.Label(row_a, text="刷新间隔", style="CardSub.TLabel").pack(side="left", padx=(16, 6))
+    ttk.Label(row_a, text="偏好设置", style="CardTitle.TLabel").pack(side="left")
+    ttk.Label(row_a, text="刷新间隔", style="CardSub.TLabel").pack(side="left", padx=(20, 7))
     combo = ttk.Combobox(row_a, textvariable=v_interval, width=8, state="readonly",
                          values=[label for _, label in tc.INTERVAL_CHOICES])
     combo.pack(side="left")
