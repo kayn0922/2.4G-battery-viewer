@@ -114,7 +114,7 @@ def _rk_read_diagnostic(diagnostics: dict) -> str:
     if not count:
         return "1 秒内未收到任何 Input Report"
     last = diagnostics.get("last", b"")
-    return f"收到 {count} 条非匹配报告；末帧={last.hex(' ').upper()}"
+    return f"收到 {count} 条报告；末帧={last.hex(' ').upper()}"
 
 
 def read_rk() -> Reading:
