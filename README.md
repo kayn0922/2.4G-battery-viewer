@@ -13,9 +13,10 @@ Windows 10/11 上读取 RK 2.4G 键盘与雷柏鼠标电量的小工具。通过
 
 ## 安装
 
-运行 `dist/DeviceBatteryViewer-Setup.exe`。安装到当前 Windows 用户的 `%LOCALAPPDATA%\Programs\DeviceBatteryViewer`，不需要管理员权限。安装器会建立桌面和开始菜单入口，并在启动文件夹添加托盘快捷方式。
-
-卸载：开始菜单 →「设备电量查看器」→「卸载设备电量查看器」。卸载保留用户配置数据 `%LOCALAPPDATA%\DeviceBatteryViewer`。
+- 推荐：安装 NSIS 后，在仓库目录运行 `makensis installer.nsi`。生成 `dist/DeviceBatteryViewer-Setup.exe`，安装到当前 Windows 用户的 `%LOCALAPPDATA%\Programs\DeviceBatteryViewer`，无需管理员权限。
+- 单文件应用：`dist/DeviceBatteryViewer.exe`。
+- 安装会建立桌面、开始菜单、卸载和启动文件夹快捷方式。
+- 卸载：开始菜单 →「设备电量查看器」→「卸载设备电量查看器」。卸载保留 `%LOCALAPPDATA%\DeviceBatteryViewer` 用户配置。
 
 ## 使用
 
@@ -27,12 +28,12 @@ Windows 10/11 上读取 RK 2.4G 键盘与雷柏鼠标电量的小工具。通过
 
 ## 从源码构建
 
-需要 Windows、Python 3.10+（含 tkinter）和 PyInstaller：
+需要 Windows、Python 3.10+（含 tkinter）、PyInstaller 和 NSIS：
 
 ```powershell
 python -m pip install pyinstaller
 python -m PyInstaller --clean --noconfirm --distpath dist --workpath build DeviceBatteryViewer.spec
-C:\Windows\System32\iexpress.exe /N /Q DeviceBatteryViewer-Setup.sed
+makensis installer.nsi
 ```
 
 产物：`dist/DeviceBatteryViewer.exe` 与 `dist/DeviceBatteryViewer-Setup.exe`。
