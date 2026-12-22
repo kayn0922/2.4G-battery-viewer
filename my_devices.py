@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""我的设备电量 —— 只显示 ATK 鼠标 + DARKRIM 耳机的简洁面板
+"""我的设备电量 —— 显示 RK 键盘 + 雷柏鼠标的简洁面板
 
 用法：
     python my_devices.py            打开界面（默认自动刷新）
     python my_devices.py --once     命令行读一次就退出
 
-界面只有两块卡片，各显示一个设备的电量，可自动刷新。
-底层复用 battery.py / darkrim_proto.py 里已经验证过的协议。
+界面显示 RK 2.4G 键盘与雷柏鼠标。RK 电量响应须完成身份确认后才显示；
+雷柏 MT760 使用只读被动状态报告。
 """
 
 from __future__ import annotations
@@ -53,63 +53,167 @@ def _find(vid: int, usage_page: int, output_len: int = 0) -> Optional[HidInterfa
     return None
 
 
-def read_atk() -> Reading:
-    """ATK / VXE 无线鼠标（内置协议 2）。"""
-    r = Reading("ATK 鼠标", "无接收器")
-    iface = _find(0x373B, 0xFF05, 64) or _find(0x373B, 0xFF02)
+RK_VID, RK_PID = 0x258A, 0x0150
+RK_USAGE_PAGE, RK_USAGE = 0xFF02, 0x0002
+RAPOO_VID, RAPOO_PID = 0x24AE, 0x1870
+RAPOO_USAGE_PAGE, RAPOO_USAGE = 0xFF00, 0x0002
+
+
+def _rk_request(command: int) -> bytes:
+    """RK receiver command 0x13 frame; checksum covers bytes 0..18."""
+    frame = bytearray(20)
+    frame[0:3] = bytes((0x13, command, 0x01))
+    frame[19] = sum(frame[:19]) & 0xFF
+    return bytes(frame)
+
+
+def _rk_valid(reply: bytes, command: int, minimum_payload: int,
+              allow_zero_checksum: bool = False) -> bool:
+    checksum = sum(reply[:19]) & 0xFF if len(reply) == 20 else -1
+    return (len(reply) == 20 and reply[0] == 0x13 and reply[1] == command
+            and reply[2] == 0x01 and reply[3] == 0
+            and (reply[4] & 0x0F) >= minimum_payload
+            and (checksum == reply[19] or (allow_zero_checksum and reply[19] == 0)))
+
+
+def _read_reply(dev: hw.HidDevice, command: int, timeout: float = 1.0,
+                allow_zero_checksum: bool = False) -> Optional[bytes]:
+    """Send one documented receiver query and wait for its matching reply."""
+    dev.drain()
+    dev.write_output(_rk_request(command))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        report = dev.read_input(timeout_ms=min(200, max(1, int((deadline - time.monotonic()) * 1000))))
+        if report and _rk_valid(report, command, 1, allow_zero_checksum):
+            return report
+    return None
+
+
+def read_rk() -> Reading:
+    """Read RK battery only after the receiver identifies a known RK keyboard."""
+    r = Reading("RK 键盘", "未连接")
+    iface = next((d for d in hw.enumerate_hid()
+                  if (d.vid, d.pid, d.usage_page, d.usage, d.input_len, d.output_len)
+                  == (RK_VID, RK_PID, RK_USAGE_PAGE, RK_USAGE, 20, 20)), None)
     if iface is None:
-        r.error = "没找到接收器（请把 2.4G 接收器插上）"
+        r.error = "未找到 RK 2.4G 接收器 (258A:0150)"
         return r
-    r.subtitle = f"{iface.vid_pid} · {iface.product or '2.4G 接收器'}"
+    r.subtitle = f"{iface.vid_pid} · {iface.product or 'RK 2.4G 接收器'}"
     try:
-        res = bt.strategy_vendor_protocol(iface) or bt.strategy_standard_battery_usage(iface)
+        with hw.HidDevice(iface.path, write=True) as dev:
+            identity = _read_reply(dev, 0x05, allow_zero_checksum=True)
+            if identity is None:
+                r.error = "接收器未返回有效键盘身份；未发送电量请求"
+                return r
+            # RK identity response: family in byte 5, model number in bytes 9..10.
+            # Do not query battery for unrecognized devices behind this shared receiver.
+            model = (identity[5], identity[9] << 8 | identity[10])
+            known = _rk_known_models()
+            if model not in known:
+                r.error = "接收器后设备不是已识别的 RK 电池键盘；未发送电量请求"
+                return r
+            r.title = f"RK {known[model]} 键盘"
+            battery = _read_reply(dev, 0x4A, allow_zero_checksum=True)
+            if battery is None:
+                r.error = f"已识别 {known[model]}，但电量命令无有效回复"
+                return r
+            level = battery[5]
+            if not 1 <= level <= 100:
+                r.error = "键盘回复的电量值无效"
+                return r
+            r.level = level
+            r.status = "充电中" if battery[6] & 0xF0 else ""
+            r.detail = "RK 2.4G 接收器电量回复（命令 0x4A）"
+            return r
     except Exception as e:
-        r.error = f"读取出错：{e}"
+        r.error = f"读取失败：{e}"
         return r
-    if res is None:
-        r.error = "这台设备没有可用的读取方式"
-        return r
-    if res.ok:
-        r.level = res.level
-        r.status = res.status_text
-        r.detail = res.source
-    else:
-        r.error = res.detail or "读取失败"
-    return r
 
 
-def read_darkrim() -> Reading:
-    """DARKRIM SHADOW 耳机（杰理方案 dongle，逆向协议）。"""
-    r = Reading("DARKRIM 耳机", "未连接")
+def _rk_known_models() -> dict[tuple[int, int], str]:
+    """Known battery-capable RK identities from the receiver protocol reference."""
+    models = [
+        (0x03, 0x0001, "H81RGB"), (0x03, 0x0005, "M75"), (0x03, 0x0011, "R87RGB"),
+        (0x03, 0x003E, "H81RGB N"), (0x03, 0x0053, "R98 RGB"), (0x03, 0x006E, "R65RGB"),
+        (0x03, 0x0071, "G98"), (0x03, 0x007F, "R75RGB"), (0x03, 0x00A7, "M75RGB"),
+        (0x03, 0x00B1, "S75RGB"), (0x03, 0x00B9, "H81RGB N"), (0x03, 0x012F, "R65RGB"),
+        (0x03, 0x0133, "R75"), (0x03, 0x0156, "R87Pro"), (0x03, 0x0180, "R87Pro"),
+        (0x03, 0x0199, "F75"), (0x03, 0x01CC, "F75"), (0x03, 0x01FC, "L75"),
+        (0x03, 0x0226, "R65"), (0x03, 0x0301, "R75"), (0x03, 0x0305, "M65"),
+        (0x03, 0x0306, "M70"), (0x03, 0x030F, "R98Pro"), (0x03, 0x0311, "L75"),
+        (0x03, 0x0316, "M65"), (0x03, 0x031C, "M70"), (0x03, 0x0341, "F99"),
+        (0x03, 0x0345, "756"), (0x03, 0x0352, "M70"), (0x03, 0x0353, "M70"),
+        (0x03, 0x0354, "M65"), (0x03, 0x0355, "M65"), (0x03, 0x0357, "Mono61"),
+        (0x03, 0x037B, "R87S"), (0x03, 0x0390, "M70"), (0x03, 0x0395, "L75"),
+        (0x03, 0x0396, "L75"), (0x03, 0x0397, "M65"), (0x03, 0x03A9, "X104"),
+        (0x03, 0x03AA, "G87"), (0x03, 0x03AE, "K99"), (0x03, 0x03CD, "L75"),
+        (0x03, 0x0405, "RK68"), (0x03, 0x0524, "R75Pro V2"), (0x03, 0x0528, "RK61"),
+        (0x03, 0x054E, "R104Pro"), (0x03, 0x0554, "R104Pro"), (0x03, 0x0556, "R104Pro"),
+        (0x03, 0x055A, "CB68"), (0x03, 0x055B, "CB75"), (0x03, 0x055D, "R104Pro"),
+        (0x03, 0x0560, "R104Pro"), (0x03, 0x0572, "L75"), (0x03, 0x0576, "L75"),
+        (0x03, 0x0578, "RK84"), (0x03, 0x0579, "F99"), (0x03, 0x057A, "F99"),
+        (0x03, 0x0587, "Mono75"), (0x06, 0x0003, "S98"), (0x06, 0x0004, "M75"),
+        (0x06, 0x000C, "N80"), (0x06, 0x000F, "S85"), (0x06, 0x001E, "M75N"),
+        (0x06, 0x0023, "S98"), (0x06, 0x0029, "N99"), (0x06, 0x002A, "M87"),
+        (0x06, 0x002C, "S98"), (0x06, 0x0039, "M87"), (0x06, 0x0049, "M87"),
+        (0x06, 0x004C, "S85"), (0x06, 0x004E, "L98"), (0x06, 0x0054, "M20"),
+        (0x06, 0x0056, "A70"), (0x06, 0x0060, "M100"), (0x06, 0x006B, "S98"),
+        (0x06, 0x006C, "N80"), (0x06, 0x006D, "S98"), (0x06, 0x006E, "S98"),
+        (0x06, 0x0072, "S98"), (0x06, 0x0073, "S98"), (0x06, 0x0074, "S98"),
+        (0x06, 0x0076, "M100"), (0x06, 0x0077, "S98"), (0x06, 0x0078, "S98"),
+        (0x06, 0x0079, "S98"), (0x06, 0x0089, "S104"), (0x06, 0x008A, "N99"),
+        (0x06, 0x008B, "N99"), (0x06, 0x008E, "S85"), (0x06, 0x008F, "S85"),
+        (0x06, 0x0090, "S85"), (0x06, 0x0091, "M100"), (0x06, 0x0093, "M100"),
+        (0x06, 0x0096, "M87"), (0x06, 0x0097, "M87"), (0x06, 0x0098, "M87"),
+        (0x06, 0x0099, "M87"), (0x06, 0x009A, "M87"), (0x06, 0x00B1, "L75Pro"),
+        (0x06, 0x00C6, "M100"), (0x06, 0x00CD, "N99"), (0x06, 0x00D1, "M75"),
+        (0x06, 0x00D2, "M75"), (0x06, 0x00D6, "S104"), (0x06, 0x00E1, "S104"),
+        (0x06, 0x00E2, "S104"), (0x06, 0x00F0, "M75"), (0x06, 0x00F1, "M75"),
+        (0x06, 0x0109, "S104"), (0x06, 0x0112, "M75"),
+    ]
+    return {(family, number): name for family, number, name in models}
+
+
+def _parse_rapoo_report(report: Optional[bytes]) -> Optional[tuple[int, bool]]:
+    """Decode the documented seven-byte Rapoo battery/status push frame."""
+    if (report and len(report) == 7 and report[0:2] == bytes((0xBB, 0xB0))
+            and report[2] == 0x01 and report[5] in (0x01, 0x02)
+            and 1 <= report[6] <= 100):
+        return report[6], report[5] == 0x02
+    return None
+
+
+def read_rapoo() -> Reading:
+    """Passively read documented Rapoo MT760 receiver battery status."""
+    r = Reading("雷柏鼠标", "未收到状态")
+    iface = next((d for d in hw.enumerate_hid()
+                  if (d.vid, d.pid, d.usage_page, d.usage, d.input_len)
+                  == (RAPOO_VID, RAPOO_PID, RAPOO_USAGE_PAGE, RAPOO_USAGE, 7)), None)
+    if iface is None:
+        r.error = "未找到雷柏 2.4G 状态接口 (24AE:1870)"
+        return r
+    r.subtitle = f"{iface.vid_pid} · {iface.product or 'Rapoo 2.4G 接收器'}"
     try:
-        info = drp.read_info(timeout=0.35)
+        with hw.HidDevice(iface.path, write=False) as dev:
+            # MT760's receiver pushes status every ~3s while the mouse is active.
+            # Listening is read-only; never send an undocumented command.
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                report = dev.read_input(timeout_ms=min(500, max(1, int((deadline - time.monotonic()) * 1000))))
+                decoded = _parse_rapoo_report(report)
+                if decoded is not None:
+                    r.level, charging = decoded
+                    r.status = "充电中" if charging else ""
+                    r.detail = "Rapoo MT760 2.4G 被动状态报告（BB B0）"
+                    return r
+        r.error = "等待 4 秒未收到有效状态；请移动鼠标后重试"
     except Exception as e:
-        r.error = f"读取出错：{e}"
-        return r
-    if not info.online:
-        r.error = info.detail or "没找到 dongle"
-        return r
-    r.subtitle = f"3654:6901 · {info.name or 'DARKRIM'}"
-    r.level = info.battery
-    r.status = ""
-    r.detail = "私有 TLV 协议（TLV 0x01 = 电量）"
-    bits = []
-    if info.dongle_firmware:
-        bits.append(f"dongle 固件 {info.dongle_firmware}")
-    if info.headset_firmware:
-        bits.append(f"耳机固件 {info.headset_firmware}")
-    if info.address:
-        bits.append(f"地址 {info.address}")
-    if info.status_code is not None:
-        bits.append(f"状态码 {info.status_code}")
-    r.extra = " · ".join(bits)
-    if r.level is None and not r.error:
-        r.error = "耳机没有上报电量（请确认耳机已开机并连上）"
+        r.error = f"读取失败：{e}"
     return r
 
 
 def read_all() -> list[Reading]:
-    return [read_atk(), read_darkrim()]
+    return [read_rk(), read_rapoo()]
 
 
 # ==========================================================================
@@ -270,9 +374,9 @@ def build_ui():
     body.columnconfigure(1, weight=1, uniform="card")
     body.rowconfigure(0, weight=1)
 
-    card_atk = DeviceCard(body, "ATK 鼠标")
+    card_atk = DeviceCard(body, "RK 键盘")
     card_atk.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-    card_dr = DeviceCard(body, "DARKRIM 耳机")
+    card_dr = DeviceCard(body, "雷柏鼠标")
     card_dr.frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
     foot = ttk.Label(root, text="正在读取…", style="Muted.TLabel", padding=(18, 4))
@@ -425,8 +529,8 @@ def build_ui():
             readings = read_all()
         except Exception:
             traceback.print_exc()
-            readings = [Reading("ATK 鼠标", "", error="读取异常"),
-                        Reading("DARKRIM 耳机", "", error="读取异常")]
+            readings = [Reading("RK 键盘", "", error="读取异常"),
+                        Reading("雷柏鼠标", "", error="读取异常")]
         results.put(("readings", readings))
 
     def refresh():
