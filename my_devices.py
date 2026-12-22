@@ -376,10 +376,10 @@ def build_ui():
     body.columnconfigure(1, weight=1, uniform="card")
     body.rowconfigure(0, weight=1)
 
-    card_atk = DeviceCard(body, "RK 键盘")
-    card_atk.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-    card_dr = DeviceCard(body, "雷柏鼠标")
-    card_dr.frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    card_keyboard = DeviceCard(body, "RK 键盘")
+    card_keyboard.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+    card_mouse = DeviceCard(body, "雷柏鼠标")
+    card_mouse.frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
     foot = ttk.Label(root, text="正在读取…", style="Muted.TLabel", padding=(18, 4))
     foot.pack(fill="x", side="bottom")
@@ -517,8 +517,8 @@ def build_ui():
 
     # ---- 刷新逻辑 ----
     def apply(readings: list[Reading]):
-        card_atk.update(readings[0])
-        card_dr.update(readings[1])
+        card_keyboard.update(readings[0])
+        card_mouse.update(readings[1])
         ok = sum(1 for r in readings if r.ok)
         foot.configure(text=f"更新于 {time.strftime('%H:%M:%S')}   "
                             f"成功读取 {ok}/2 个设备"
@@ -540,7 +540,7 @@ def build_ui():
             return
         state["busy"] = True
         btn.configure(state="disabled")
-        foot.configure(text="正在读取…（耳机的协议要几秒钟）")
+        foot.configure(text="正在读取设备电量…")
         threading.Thread(target=worker, daemon=True).start()
 
     def _reschedule():
@@ -602,7 +602,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="我的设备电量")
     parser.add_argument("--once", action="store_true", help="命令行读一次就退出")
     parser.add_argument("--install-links", action="store_true",
-                        help="在桌面重建软连接（项目文件夹 + 启动脚本）")
+                        help="在桌面重建应用快捷方式")
     parser.add_argument("--autostart", choices=["on", "off", "status"],
                         help="开机自启：on 打开 / off 关闭 / status 查看")
     args = parser.parse_args()
