@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 
 def main() -> int:
     args = sys.argv[1:]
-    if args and args[0] == "--install":
+    is_setup_exe = (getattr(sys, "frozen", False)
+                    and os.path.basename(sys.executable).lower().endswith("-setup.exe"))
+    if is_setup_exe or (args and args[0] == "--install"):
         import installer_support
         try:
             return installer_support.install()
